@@ -4,23 +4,64 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>AR</title>
-  <script src="https://aframe.io/releases/1.5.0/aframe.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
+  <!-- 8th Wall: 8-Frame (A-Frame від 8th Wall) + рушій XR (Image Targets) -->
+  <script crossorigin="anonymous" src="./external/8frame-1.5.0.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@8thwall/engine-binary@1/dist/xr.js" async crossorigin="anonymous" data-preload-chunks="slam"></script>
   <script>
-    // Стабілізатор пози: читає "сиру" позу з source (mindar-image-target)
-    // і віддає стабільну позу своїм дітям.
-    //  - перший трекінг запам'ятовується, далі поза ЗАМОРОЖЕНА (мертва зона);
-    //  - розморожується, лише якщо маркер зсунувся більше ніж deadPos / deadRot;
-    //  - після розморозки м'яко наздоганяє сиру позу (follow), а при критичному
-    //    стрибку (critPos / critRot) наздоганяє швидко;
-    //  - коли поза знову заспокоїлась - заморожується на новому місці.
+    // Ціль 8th Wall: слухає xrimagefound / xrimageupdated / xrimagelost для
+    // зображення з іменем name, переносить позу на свою сутність і кидає
+    // targetFound / targetLost (як раніше mindar-image-target).
+    AFRAME.registerComponent('xr-image-target', {
+      schema: { name: { type: 'string' } },
+      init() {
+        this.el.object3D.visible = false;
+        this.found = false;
+        this.onFound = this.onFound.bind(this);
+        this.onLost = this.onLost.bind(this);
+        this.el.sceneEl.addEventListener('xrimagefound', this.onFound);
+        this.el.sceneEl.addEventListener('xrimageupdated', this.onFound);
+        this.el.sceneEl.addEventListener('xrimagelost', this.onLost);
+      },
+      remove() {
+        this.el.sceneEl.removeEventListener('xrimagefound', this.onFound);
+        this.el.sceneEl.removeEventListener('xrimageupdated', this.onFound);
+        this.el.sceneEl.removeEventListener('xrimagelost', this.onLost);
+      },
+      onFound({ detail }) {
+        if (detail.name !== this.data.name) return;
+        const obj = this.el.object3D;
+        obj.position.set(detail.position.x, detail.position.y, detail.position.z);
+        obj.quaternion.set(detail.rotation.x, detail.rotation.y, detail.rotation.z, detail.rotation.w);
+        obj.scale.set(detail.scale, detail.scale, detail.scale);
+        obj.visible = true;
+        if (!this.found) {
+          this.found = true;
+          this.el.emit('targetFound');
+        }
+      },
+      onLost({ detail }) {
+        if (detail.name !== this.data.name) return;
+        this.el.object3D.visible = false;
+        if (this.found) {
+          this.found = false;
+          this.el.emit('targetLost');
+        }
+      }
+    });
+
+    // Стабілізатор пози: читає "сиру" позу з source (xr-image-target)
+    // і віддає згладжену позу своїм дітям. Адаптивне згладжування (без заморожування,
+    // бо поза відносна до камери і "заморожений" контент ковзав би по маркеру):
+    //  - дрібне тремтіння (менше deadPos / deadRot) згладжується сильно (швидкість ~ follow);
+    //  - чим більший рух відносно цих порогів, тим швидше наздоганяємо (квадратично);
+    //  - критичний стрибок (critPos / critRot) - миттєво.
     AFRAME.registerComponent('pose-stabilizer', {
       schema: {
         source:  { type: 'selector' },
-        deadPos: { default: 3 },   // мертва зона позиції, % ширини маркера
-        deadRot: { default: 2 },   // мертва зона повороту, градуси
-        follow:  { default: 8 },   // швидкість наздоганяння, 1/с
-        critPos: { default: 35 },  // "критичний" зсув, % ширини маркера
+        deadPos: { default: 1 },   // поріг "тремтіння" позиції, % висоти цілі
+        deadRot: { default: 1 },   // поріг "тремтіння" повороту, градуси
+        follow:  { default: 6 },   // базова швидкість наздоганяння при тремтінні, 1/с
+        critPos: { default: 35 },  // "критичний" зсув, % висоти цілі
         critRot: { default: 20 }   // "критичний" поворот, градуси
       },
       init() {
@@ -32,8 +73,6 @@
         this.quat = new T.Quaternion();
         this.scl = new T.Vector3(1, 1, 1);
         this.hasPose = false;
-        this.following = true;
-        this.calm = 0;
         this.el.object3D.visible = false;
       },
       tick(time, delta) {
@@ -55,8 +94,6 @@
           this.quat.copy(this.rawQuat);
           this.scl.copy(this.rawScale);
           this.hasPose = true;
-          this.following = true;         // перші кадри ще наздоганяємо, потім заморозимось
-          this.calm = 0;
         } else {
           const d = this.data;
           const dt = Math.min(delta || 16, 100) / 1000;
@@ -64,27 +101,18 @@
           const posErr = this.rawPos.distanceTo(this.pos) / unit * 100;
           const rotErr = this.rawQuat.angleTo(this.quat) * 180 / Math.PI;
 
-          if (!this.following && (posErr > d.deadPos || rotErr > d.deadRot)) {
-            this.following = true;       // реальний рух - розморожуємо
-            this.calm = 0;
+          let a;
+          if (posErr > d.critPos || rotErr > d.critRot) {
+            a = 1;                       // критичний стрибок - одразу на місце
+          } else {
+            const motion = Math.max(posErr / Math.max(d.deadPos, 0.01),
+                                    rotErr / Math.max(d.deadRot, 0.01));
+            const rate = d.follow * (1 + motion * motion);
+            a = 1 - Math.exp(-rate * dt);
           }
-
-          if (this.following) {
-            const critical = posErr > d.critPos || rotErr > d.critRot;
-            const k = 1 - Math.exp(-d.follow * dt);
-            const a = critical ? Math.max(k, 0.6) : k;
-            this.pos.lerp(this.rawPos, a);
-            this.quat.slerp(this.rawQuat, a);
-            this.scl.lerp(this.rawScale, a);
-
-            const pe = this.rawPos.distanceTo(this.pos) / unit * 100;
-            const re = this.rawQuat.angleTo(this.quat) * 180 / Math.PI;
-            if (pe < d.deadPos * 0.5 && re < d.deadRot * 0.5) {
-              if (++this.calm >= 6) this.following = false;   // заспокоїлось - морозимо
-            } else {
-              this.calm = 0;
-            }
-          }
+          this.pos.lerp(this.rawPos, a);
+          this.quat.slerp(this.rawQuat, a);
+          this.scl.lerp(this.rawScale, a);
         }
 
         out.position.copy(this.pos);
@@ -158,6 +186,14 @@
       font: 13px Arial, sans-serif;
     }
     #tracking-controls h2 { margin: 0 0 8px; font-size: 14px; }
+    .tracking-switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 38px;
+    }
+    .tracking-switch-row input { width: 24px; height: 24px; margin: 0; }
+    .tracking-hint { color: #aaa; font-size: 11px; margin-bottom: 4px; }
     .tracking-control-row {
       display: grid;
       grid-template-columns: minmax(0, 1fr) 68px 32px 32px;
@@ -206,31 +242,12 @@
 </div>
 <button id="tracking-toggle" type="button" aria-expanded="true" aria-controls="tracking-controls" aria-label="Сховати налаштування трекінгу" title="Налаштування">&#9881;</button>
 <section id="tracking-controls" aria-label="Налаштування трекінгу">
-  <h2>Налаштування трекінгу</h2>
-  <div class="tracking-control-row">
-    <span>filterMinCF</span>
-    <output data-tracking-value="filterMinCF" aria-live="polite"></output>
-    <button type="button" data-tracking-setting="filterMinCF" data-direction="-1" aria-label="Зменшити filterMinCF" disabled>-</button>
-    <button type="button" data-tracking-setting="filterMinCF" data-direction="1" aria-label="Збільшити filterMinCF" disabled>+</button>
-  </div>
-  <div class="tracking-control-row">
-    <span>filterBeta</span>
-    <output data-tracking-value="filterBeta" aria-live="polite"></output>
-    <button type="button" data-tracking-setting="filterBeta" data-direction="-1" aria-label="Зменшити filterBeta" disabled>-</button>
-    <button type="button" data-tracking-setting="filterBeta" data-direction="1" aria-label="Збільшити filterBeta" disabled>+</button>
-  </div>
-  <div class="tracking-control-row">
-    <span>warmupTolerance</span>
-    <output data-tracking-value="warmupTolerance" aria-live="polite"></output>
-    <button type="button" data-tracking-setting="warmupTolerance" data-direction="-1" aria-label="Зменшити warmupTolerance" disabled>-</button>
-    <button type="button" data-tracking-setting="warmupTolerance" data-direction="1" aria-label="Збільшити warmupTolerance" disabled>+</button>
-  </div>
-  <div class="tracking-control-row">
-    <span>missTolerance</span>
-    <output data-tracking-value="missTolerance" aria-live="polite"></output>
-    <button type="button" data-tracking-setting="missTolerance" data-direction="-1" aria-label="Зменшити missTolerance" disabled>-</button>
-    <button type="button" data-tracking-setting="missTolerance" data-direction="1" aria-label="Збільшити missTolerance" disabled>+</button>
-  </div>
+  <h2>Трекінг</h2>
+  <label class="tracking-switch-row">
+    <span>SLAM (простір)</span>
+    <input id="slam-toggle" type="checkbox">
+  </label>
+  <div class="tracking-hint">Перемикання перезавантажує сторінку</div>
   <h2 style="margin-top:10px">Стабілізація</h2>
   <div class="tracking-control-row">
     <span>stabPos, %</span>
@@ -252,34 +269,32 @@
   </div>
 </section>
 <button id="sound-toggle" type="button" aria-pressed="false" hidden>Увімкнути звук</button>
-<a-scene mindar-image="imageTargetSrc: ./target.mind;
-                       filterMinCF: 0.0001;
-                       filterBeta: 10;
-                       warmupTolerance: 3;
-                       missTolerance: 10;
-                       autoStart: false;"
-         vr-mode-ui="enabled: false"
+<!-- xrweb додається з коду (startAR), коли медіа вже завантажене -->
+<a-scene vr-mode-ui="enabled: false"
          device-orientation-permission-ui="enabled: false">
 
     <a-assets>
       <img id="1_1_back" src="./1_back.png">
       <img id="2_1_back" src="./2_back.png">
       <img id="3_1_back" src="./3_back.png">
-      <video id="sequence-video-1" src="./1.mp4" muted playsinline crossorigin="anonymous" preload="metadata"></video>
-      <video id="sequence-video-2" src="./2.mp4" muted playsinline crossorigin="anonymous" preload="metadata"></video>
-      <video id="sequence-video-3" src="./3.mp4" muted playsinline crossorigin="anonymous" preload="metadata"></video>
+      <video id="sequence-video-1" src="./1.mp4" muted playsinline crossorigin="anonymous" preload="auto"></video>
+      <video id="sequence-video-2" src="./2.mp4" muted playsinline crossorigin="anonymous" preload="auto"></video>
+      <video id="sequence-video-3" src="./3.mp4" muted playsinline crossorigin="anonymous" preload="auto"></video>
     </a-assets>
 
     <a-camera position="0 0 0" look-controls="enabled: false"
               cursor="fuse: false; rayOrigin: mouse;"
               raycaster="far: 10000; objects: .clickable"></a-camera>
 
-    <!-- сирий трекінг MindAR: з нього лише читається поза -->
-    <a-entity id="target" mindar-image-target="targetIndex: 0"></a-entity>
+    <!-- сирий трекінг 8th Wall: з нього лише читається поза.
+         Ціль image-targets/bottle-tag.json (Marker20.png, низ 1188x1584): висота = 1, ширина = 0.75 -->
+    <a-entity id="target" xr-image-target="name: bottle-tag"></a-entity>
 
     <!-- стабілізований корінь: сюди переїхав весь контент -->
     <a-entity id="stable-root" pose-stabilizer="source: #target">
-      <a-entity id="container" position="0 0 0" scale="1.6 1.6 1.6">
+      <!-- картка по центру QR: зсув і масштаб пораховані з координат QR у Marker20.png
+           (1.6 x ширина QR / висота цілі = 0.47) -->
+      <a-entity id="container" position="0.0035 -0.0691 0" scale="0.47 0.47 0.47">
         <a-image id="card-a" class="clickable" src="#1_1_back"
                  material="transparent: true; opacity: 1; depthWrite: false"
                  position="0 0 0" width="1" height="1.481"></a-image>
@@ -325,14 +340,11 @@
     const scene = document.querySelector('a-scene');
     const trackingControls = document.getElementById('tracking-controls');
     const stableRoot = document.getElementById('stable-root');
+    // 8th Wall сам згладжує позу, тому наш стабілізатор за замовчуванням легкий
     const trackingSettingDefinitions = [
-      { key: 'filterMinCF', step: 0.0001, minimum: 0.0001, decimals: 4 },
-      { key: 'filterBeta', step: 1, minimum: 0, decimals: 0 },
-      { key: 'warmupTolerance', step: 1, minimum: 0, decimals: 0 },
-      { key: 'missTolerance', step: 1, minimum: 0, decimals: 0 },
-      { key: 'stabPos', step: 0.5, minimum: 0, decimals: 1, local: true, initial: 3 },
-      { key: 'stabRot', step: 0.5, minimum: 0, decimals: 1, local: true, initial: 2 },
-      { key: 'stabFollow', step: 1, minimum: 1, decimals: 0, local: true, initial: 8 }
+      { key: 'stabPos', step: 0.25, minimum: 0.25, decimals: 2, initial: 0.5 },
+      { key: 'stabRot', step: 0.25, minimum: 0.25, decimals: 2, initial: 0.5 },
+      { key: 'stabFollow', step: 1, minimum: 1, decimals: 0, initial: 12 }
     ];
     let trackingSettings = null;
     let activeTrackingPress = null;
@@ -362,47 +374,20 @@
     }
 
     function initializeTrackingSettings() {
-      const sceneSettings = scene.getAttribute('mindar-image');
-      if (!sceneSettings) throw new Error('MindAR image tracking settings are unavailable.');
-
       trackingSettings = Object.fromEntries(
-        trackingSettingDefinitions.map(({ key, local, initial }) => [key, local ? initial : sceneSettings[key]])
+        trackingSettingDefinitions.map(({ key, initial }) => [key, initial])
       );
-      trackingSettingDefinitions.forEach(({ key }) => {
-        if (!Number.isFinite(trackingSettings[key])) {
-          throw new Error(`MindAR image tracking setting is invalid: ${key}`);
-        }
-      });
       renderTrackingSettings();
+      applyTrackingSettings();
       trackingControls.querySelectorAll('button').forEach(button => {
         button.disabled = false;
       });
     }
 
-    function applyStabilization() {
+    function applyTrackingSettings() {
       stableRoot.setAttribute('pose-stabilizer', 'deadPos', trackingSettings.stabPos);
       stableRoot.setAttribute('pose-stabilizer', 'deadRot', trackingSettings.stabRot);
       stableRoot.setAttribute('pose-stabilizer', 'follow', trackingSettings.stabFollow);
-    }
-
-    function applyTrackingSettings() {
-      applyStabilization();
-      const system = scene.systems['mindar-image-system'];
-      if (!system) throw new Error('MindAR image tracking is not initialized.');
-
-      const mindarSettings = Object.fromEntries(
-        trackingSettingDefinitions
-          .filter(({ local }) => !local)
-          .map(({ key }) => [key, trackingSettings[key]])
-      );
-      Object.assign(system, mindarSettings);
-      if (!system.controller) return;
-
-      Object.assign(system.controller, mindarSettings);
-      system.controller.trackingStates.forEach(({ filter }) => {
-        filter.minCutOff = trackingSettings.filterMinCF;
-        filter.beta = trackingSettings.filterBeta;
-      });
     }
 
     function adjustTrackingSetting(button) {
@@ -505,6 +490,23 @@
       trackingToggle.addEventListener(eventName, event => event.stopPropagation());
     });
 
+    // ---- SLAM: рушій не вмикає його на льоту, тому зберігаємо вибір і перезавантажуємо ----
+    const SLAM_KEY = 'slamEnabled';
+    const slamToggle = document.getElementById('slam-toggle');
+    let slamEnabled = false;
+    try { slamEnabled = localStorage.getItem(SLAM_KEY) === '1'; } catch (error) { /* ігноруємо */ }
+    slamToggle.checked = slamEnabled;
+    slamToggle.addEventListener('change', () => {
+      try {
+        localStorage.setItem(SLAM_KEY, slamToggle.checked ? '1' : '0');
+      } catch (error) {
+        slamToggle.checked = slamEnabled;
+        console.error('Unable to save the SLAM setting.', error);
+        return;
+      }
+      window.location.reload();
+    });
+
     let panelHiddenBefore = false;
     try { panelHiddenBefore = localStorage.getItem(PANEL_KEY) === '1'; } catch (error) { /* ігноруємо */ }
     if (panelHiddenBefore) setPanelVisible(false, false);
@@ -556,6 +558,8 @@
         });
         return;
       }
+      // ролик уже дограв: лишаємо останній кадр, а не запускаємо з початку
+      if (video.ended) return;
       video.muted = !soundEnabled;
       video.play().catch(error => {
         console.error(`Unable to play ${video.currentSrc || video.src}.`, error);
@@ -631,27 +635,50 @@
 
       const images = ['1_1_back', '2_1_back', '3_1_back']
         .map(id => document.getElementById(id));
+      // ролики качаємо повністю наперед: інакше при свайпі картка зникає,
+      // поки підвантажується наступне відео (iOS ігнорує preload="auto")
+      const pendingVideos = sequenceVideos.filter(video => !video.src.startsWith('blob:'));
+      const total = images.length + pendingVideos.length;
       const failures = [];
       let completed = 0;
-      preloadProgress.max = images.length;
-      preloadProgress.value = completed;
-      preloadLabel.textContent = `Завантаження зображень: ${completed} / ${images.length}`;
-      await Promise.all(images.map(async media => {
+      const updateProgress = () => {
+        preloadProgress.value = completed;
+        preloadLabel.textContent = `Завантаження: ${completed} / ${total}`;
+      };
+      preloadProgress.max = total;
+      updateProgress();
+      const preloadImage = async media => {
         try {
           await media.decode();
         } catch (error) {
           failures.push(error.message);
         } finally {
           completed++;
-          preloadProgress.value = completed;
-          preloadLabel.textContent = `Завантаження зображень: ${completed} / ${images.length}`;
+          updateProgress();
         }
-      }));
+      };
+      const preloadVideo = async video => {
+        try {
+          const response = await fetch(video.getAttribute('src'), {
+            headers: { 'ngrok-skip-browser-warning': '1' }
+          });
+          if (!response.ok) throw new Error(`${video.getAttribute('src')}: HTTP ${response.status}`);
+          const blob = await response.blob();
+          video.src = URL.createObjectURL(blob);
+          video.load();
+        } catch (error) {
+          failures.push(error.message);
+        } finally {
+          completed++;
+          updateProgress();
+        }
+      };
+      await Promise.all([...images.map(preloadImage), ...pendingVideos.map(preloadVideo)]);
       isPreloading = false;
       preloadRetry.disabled = false;
       if (failures.length) {
-        console.error('Some card images failed to preload:', failures);
-        preloadLabel.textContent = `Не вдалося завантажити ${failures.length} з ${images.length} зображень.`;
+        console.error('Some media failed to preload:', failures);
+        preloadLabel.textContent = `Не вдалося завантажити ${failures.length} з ${total} файлів.`;
         preloadError.textContent = 'Перевірте з’єднання та повторіть спробу.';
         preloadError.hidden = false;
         preloadRetry.hidden = false;
@@ -666,7 +693,7 @@
       if (arStarted) return;
       if (demoMode) {
         try {
-          target.removeAttribute('mindar-image-target');
+          target.removeAttribute('xr-image-target');
           target.object3D.matrixAutoUpdate = true;
           target.setAttribute('position', '0 0 -2');
           target.object3D.updateMatrixWorld(true);
@@ -689,28 +716,90 @@
         return;
       }
       preloadOverlay.hidden = false;
-      preloadLabel.textContent = 'Зображення готові. Запуск камери...';
+      preloadLabel.textContent = 'Файли готові. Запуск камери...';
       preloadProgress.hidden = true;
       preloadError.hidden = true;
       preloadRetry.hidden = true;
-      try {
-        const system = scene.systems['mindar-image-system'];
-        if (!system) throw new Error('MindAR image tracking is not initialized.');
-        arStarted = true;
-        system.start();
-      } catch (error) {
-        arStarted = false;
-        preloadLabel.textContent = 'Не вдалося запустити камеру.';
-        preloadError.textContent = error.message;
-        preloadError.hidden = false;
-        preloadRetry.textContent = 'Повторити запуск камери';
+      arStarted = true;
+      // SLAM на iOS потребує дозволу на датчики руху, а його можна
+      // запитати лише після дотику користувача - показуємо кнопку
+      if (slamEnabled && needsMotionPermission()) {
+        preloadLabel.textContent = 'Режим SLAM: потрібен доступ до датчиків руху.';
+        preloadRetry.textContent = 'Почати';
         preloadRetry.hidden = false;
-        console.error('Unable to start MindAR.', error);
+        motionPermissionPending = true;
+        return;
+      }
+      launchXR();
+    }
+
+    let motionPermissionPending = false;
+
+    function needsMotionPermission() {
+      return typeof DeviceMotionEvent !== 'undefined' &&
+        typeof DeviceMotionEvent.requestPermission === 'function';
+    }
+
+    async function requestMotionPermission() {
+      motionPermissionPending = false;
+      preloadRetry.hidden = true;
+      preloadLabel.textContent = 'Запуск камери...';
+      try {
+        const results = await Promise.all([
+          DeviceMotionEvent.requestPermission(),
+          typeof DeviceOrientationEvent !== 'undefined' &&
+            typeof DeviceOrientationEvent.requestPermission === 'function'
+            ? DeviceOrientationEvent.requestPermission()
+            : 'granted'
+        ]);
+        if (results.some(result => result !== 'granted')) {
+          showCameraError('Доступ до датчиків руху не надано. Дозвольте його або вимкніть SLAM у налаштуваннях.');
+          return;
+        }
+      } catch (error) {
+        showCameraError(error.message);
+        console.error('Unable to request motion permission.', error);
+        return;
+      }
+      launchXR();
+    }
+
+    function launchXR() {
+      // xr.js вантажиться async: компонент xrweb з'являється лише після xrloaded
+      if (window.XR8) startXR();
+      else window.addEventListener('xrloaded', startXR, { once: true });
+    }
+
+    async function startXR() {
+      try {
+        const response = await fetch('./image-targets/bottle-tag.json', {
+          headers: { 'ngrok-skip-browser-warning': '1' }
+        });
+        if (!response.ok) throw new Error(`image-targets/bottle-tag.json: HTTP ${response.status}`);
+        const targetData = await response.json();
+        XR8.XrController.configure({ imageTargetData: [targetData] });
+        if (scene.hasAttribute('xrweb')) scene.removeAttribute('xrweb');
+        scene.setAttribute('xrweb', `disableWorldTracking: ${!slamEnabled}`);
+      } catch (error) {
+        showCameraError(error.message);
+        console.error('Unable to start 8th Wall.', error);
       }
     }
 
+    function showCameraError(message) {
+      arStarted = false;
+      preloadOverlay.hidden = false;
+      preloadProgress.hidden = true;
+      preloadLabel.textContent = 'Не вдалося запустити камеру.';
+      preloadError.textContent = message || 'Перевірте дозвіл на використання камери.';
+      preloadError.hidden = false;
+      preloadRetry.textContent = 'Повторити запуск камери';
+      preloadRetry.hidden = false;
+    }
+
     preloadRetry.addEventListener('click', () => {
-      if (assetsReady) startAR();
+      if (motionPermissionPending) requestMotionPermission();
+      else if (assetsReady) startAR();
       else preloadMedia();
     });
 
@@ -724,19 +813,17 @@
       if (markerVisible && side === 'front') playSequence(cards.indexOf(activeCard));
     });
 
-    scene.addEventListener('arReady', () => {
+    // події рушія 8th Wall
+    scene.addEventListener('realityready', () => {
       preloadOverlay.hidden = true;
       soundToggle.hidden = false;
     });
-    scene.addEventListener('arError', event => {
-      arStarted = false;
-      preloadOverlay.hidden = false;
-      preloadProgress.hidden = true;
-      preloadLabel.textContent = 'Не вдалося запустити камеру.';
-      preloadError.textContent = event.detail?.error || 'Перевірте дозвіл на використання камери.';
-      preloadError.hidden = false;
-      preloadRetry.textContent = 'Повторити запуск камери';
-      preloadRetry.hidden = false;
+    scene.addEventListener('realityerror', event => {
+      const detail = event.detail || {};
+      const message = detail.error?.message || detail.error ||
+        (detail.isDeviceBrowserCompatible === false ? 'Цей браузер не підтримує AR.' : '');
+      console.error('8th Wall reality error.', detail);
+      showCameraError(String(message || ''));
     });
 
     function run(action) {
